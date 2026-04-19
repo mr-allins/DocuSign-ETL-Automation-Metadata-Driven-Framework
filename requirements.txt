@@ -1,0 +1,22 @@
+## para usar no intuito de instalar as bibliotecas requeridas, execute "pip install -r requirements.txt"
+
+# Integração com HashiCorp Vault (usado em vault.py/auth.py)
+hvac==2.1.0
+
+# Manipulação de arquivos YAML (usado em config.py)
+PyYAML==6.0.1
+
+# ORM e Conexão com Banco de Dados (usado em db.py)
+SQLAlchemy==2.0.25
+pyodbc==5.0.1
+
+# Agendamento de tarefas (usado em main.py)
+# Versão fixa para garantir o namespace 'schedule.every()'
+schedule==1.2.1
+
+# Requisições HTTP e Autenticação (usado em docusign.py e auth.py)
+requests==2.31.0
+PyJWT==2.8.0
+
+# Estruturas de dados e validação (usado em config.py/auth.py)
+pydantic==2.6.1

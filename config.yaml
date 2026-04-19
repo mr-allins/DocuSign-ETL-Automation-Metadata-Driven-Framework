@@ -1,0 +1,141 @@
+# 1. Configuração de Autenticação Dinâmica (API DocuSign)
+api_credentials:
+  module: ""  # Caminho para o seu script de coleta
+  method: "" # Nome da função a ser executada para ter os returns
+  params:
+    url: ""
+    mount_point: ""
+    path: ""
+    keys: ["INTEGRATION_KEY", "RSA_PRIVATE_P", "USER_ID_P"]
+  return:
+    INTEGRATION_KEY: "INTEGRATION_KEY"
+    USER_ID: "USER_ID_P"
+    RSA_PRIVATE: "RSA_PRIVATE_P"
+
+# 2. Configuração de Autenticação Dinâmica (Banco de Dados)
+db_credentials:
+  module: "" # Caminho para o seu script de coleta
+  method: "" # Nome da função a ser executada para ter os returns
+  params:
+    url: ""
+    mount_point: ""
+    path: ""
+    server: ""
+  return:
+    CONNECTION_STRING: "conn_str"
+
+# 3. Regras de Negócio e Automação
+automacao:
+  account_id: ["", ""] # Possivel coletar de mais de uma conta ao mesmo tempo
+  base_uri: "https://na3.docusign.net"
+  auth_url: "https://account.docusign.com"
+  intervalo_minutos: 5
+  hora_finalizacao: "21:00"
+  default_lookback_date: "01/01/2000"
+  full_load: True
+  token_expiration_seconds: 660
+  grace_period_seconds: 10
+  max_retries: 3
+  retry_delay: 5
+  retry_backoff: 2
+
+# 4. Filtros de Coleta (Passados para list_envelopes)
+envelope_filters:
+  "include": "recipients, custom_fields"
+  "order_by": "status_changed"
+  "count": 1000
+  "order": "asc"
+
+# 5. Filtros de Coleta (Passados para list_users)
+user_filters:
+  additional_info: "true"
+
+# 6. Mapeamento ETL (Metadados de Destino Obrigatórios)
+ETL:
+  DM_DOCUSIGN_GRUPO:
+    dw: "DW_DOCUSIGN"
+    schema: ""
+    steps:
+      - from: "users.groupList"
+        select:
+          "CD_GRUPO varchar(20)": "groupId"
+          "NM_GRUPO varchar(100)": "groupName"
+          "TP_GRUPO varchar(100)": "groupType"
+
+  DM_DOCUSIGN_GRUPO_USUARIO:
+    dw: "DW_DOCUSIGN"
+    schema: ""
+    steps:
+      - from: "users"
+        select:
+          "CD_USUARIO varchar(50)": "userId"
+          "CD_GRUPO varchar(20)": "groupList.groupId"
+          "DT_ULTIMA_MODIFICACAO DATETIME": "groupList.lastModifiedOn"
+
+  DM_DOCUSIGN_USUARIO:
+    dw: "DW_DOCUSIGN"
+    schema: ""
+    steps:
+      - from: "users"
+        select:
+          "CD_USUARIO varchar(50)": "userId"
+          "NM_USUARIO varchar(100)": "userName"
+          "CD_CONTA_USUARIO varchar(50)": "defaultAccountId"
+          "ST_CONTA_ADMIN SimNao": "isAdmin"
+          "ST_CONTA_ADMIN_ALTERNATIVO SimNao": "isAlternateAdmin"
+          "ST_USUARIO VARCHAR(20)": "userStatus"
+          "CD_PERFIL_PERMISSOES varchar(20)": "permissionProfileId"
+          "NM_PERFIL_PERMISSOES varchar(100)": "permissionProfileName"
+          "DT_ULTIMA_MODIFICACAO_PERFIL DATETIME": "userProfileLastModifiedDate"
+          "DS_EMAIL varchar(100)": "email"
+          "DS_CARGO varchar(100)": "jobTitle"
+          "DS_EMPRESA varchar(100)": "company"
+
+  DM_DOCUSIGN_DESTINATARIO_ENVELOPE:
+    dw: "DW_DOCUSIGN"
+    schema: ""
+    steps:
+      - from: "envelopes"
+        select:
+          "CD_ENVELOPE varchar(50)": "envelopeId"
+      - from: "envelopes.recipients.signers UNION envelopes.recipients.carbonCopies"
+        select:
+          "CD_DESTINATARIO_ENVELOPE varchar(50)": "recipientIdGuid"
+          "CD_DESTINATARIO varchar(50)": "userId"
+          "NM_DESTINATARIO varchar(100)": "name"
+          "DS_EMAIL varchar(100)": "email"
+          "TP_DESTINATARIO varchar(50)": "recipientType"
+          "ST_DESTINATARIO varchar(50)": "status"
+          "DT_ASSINATURA DATETIME": "signedDateTime"
+          "DT_ENTREGA DATETIME": "deliveredDateTime"
+          "DT_ULTIMO_ENVIO DATETIME": "sentDateTime"
+
+  FT_DOCUSIGN_ENVELOPE:
+    dw: "DW_DOCUSIGN"
+    schema: ""
+    steps:
+      - from: "envelopes.customFields.listCustomFields"
+        where: "name = 'Agência'" # Estrutura "valor simbolo 'valor'"
+        select:
+          "DS_AGENCIA varchar(5)": "value"
+      - from: "envelopes"
+        select:
+          "DT_ATUALIZACAO_BI now": ""
+          "CD_ENVELOPE varchar(50)": "envelopeId"
+          "ST_ENVELOPE varchar(50)": "status"
+          "DS_EMAIL_ASSUNTO varchar(100)": "emailSubject"
+          "DS_EMAIL_CORPO varchar(100)": "emailBlurb"
+          "DT_CRIACAO DATETIME": "createdDateTime"
+          "DT_ULTIMA_MODIFICACAO_ENVELOPE DATETIME": "lastModifiedDateTime"
+          "DT_ENTREGA DATETIME": "deliveredDateTime"
+          "DT_PRIMEIRO_ENVIO DATETIME": "initialSentDateTime"
+          "DT_ULTIMO_ENVIO DATETIME": "sentDateTime"
+          "DT_CONCLUSAO DATETIME": "completedDateTime"
+          "DT_STATUS_MODIFICACAO DATETIME": "statusChangedDateTime"
+          "DT_EXPIRACAO DATETIME": "expireDateTime"
+          "TP_PODE_EXPIRAR SimNao": "expireEnabled"
+          "QT_DIAS_RESTANTES_EXPIRACAO INT": "expireAfter"
+          "CD_USUARIO varchar(50)": "sender.userId"
+          "CD_CONTA varchar(50)": "sender.accountId"
+          "USER_IP varchar(50)": "sender.ipAddress"
+          "QT_DESTINATARIO INT": "recipients.recipientCount"
