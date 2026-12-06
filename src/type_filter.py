@@ -73,7 +73,6 @@ def _cast_bool(value, dtype, dlen):
 # Dicionário que mapeia a string do YAML para a função correspondente
 CAST_STRATEGIES = {
     'simnao': _cast_simnao,
-    'ds_conta': _cast_conta_nome,
     'datetime': _cast_datetime_or_date,
     'date': _cast_datetime_or_date,
     'varchar': _cast_text,

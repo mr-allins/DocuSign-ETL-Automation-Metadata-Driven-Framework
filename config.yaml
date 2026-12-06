@@ -54,7 +54,7 @@ user_filters:
 ETL:
   DM_DOCUSIGN_GRUPO:
     dw: "DW_DOCUSIGN"
-    schema: ""
+    schema: "dbo"
     steps:
       - from: "users.groupList"
         select:
@@ -64,7 +64,7 @@ ETL:
 
   DM_DOCUSIGN_GRUPO_USUARIO:
     dw: "DW_DOCUSIGN"
-    schema: ""
+    schema: "dbo"
     steps:
       - from: "users"
         select:
@@ -74,7 +74,7 @@ ETL:
 
   DM_DOCUSIGN_USUARIO:
     dw: "DW_DOCUSIGN"
-    schema: ""
+    schema: "dbo"
     steps:
       - from: "users"
         select:
@@ -93,7 +93,7 @@ ETL:
 
   DM_DOCUSIGN_DESTINATARIO_ENVELOPE:
     dw: "DW_DOCUSIGN"
-    schema: ""
+    schema: "dbo"
     steps:
       - from: "envelopes"
         select:
@@ -112,7 +112,7 @@ ETL:
 
   FT_DOCUSIGN_ENVELOPE:
     dw: "DW_DOCUSIGN"
-    schema: ""
+    schema: "dbo"
     steps:
       - from: "envelopes.customFields.listCustomFields"
         where: "name = 'Agência'" # Estrutura "valor simbolo 'valor'"

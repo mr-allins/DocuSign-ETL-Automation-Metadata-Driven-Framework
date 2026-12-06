@@ -1,5 +1,3 @@
-from logging import Logger
-
 import requests
 from typing import List, Dict, Tuple
 from .decorators import execution_watcher, auto_auth, retry_on_failure
@@ -27,7 +25,7 @@ def list_users(base_uri: str, account_id: str, nextUri: str|bool = True, token=N
 
     data = resp.json()
     nextUri = data.get("nextUri") or False
-    return resp.json().get("users", []), nextUri
+    return data.get("users", []), nextUri
 
 
 @execution_watcher
@@ -53,5 +51,4 @@ def list_envelopes(base_uri: str, account_id: str, nextUri: str|bool = True, tok
 
     data = resp.json()
     nextUri = data.get("nextUri") or False
-    print(data.get("totalSetSize"))
-    return resp.json().get("envelopes", []), nextUri
+    return data.get("envelopes", []), nextUri

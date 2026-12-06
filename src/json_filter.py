@@ -1,4 +1,8 @@
+import logging
+
 from .type_filter import CAST_STRATEGIES
+
+logger = logging.getLogger("JsonFilter")
 
 def parse_col_header(key_str):
     col_name, type_def = key_str.split(' ', 1)
@@ -223,7 +227,7 @@ def process_single_item(item, table_steps, root_type):
                     valid_targets.append(t)
                 else:
                     # --- CORREÇÃO 2: Justificativa de Descarte por Filtro ---
-                    print(
+                    logger.info(
                         f"[JUSTIFICATIVA] Envelope {row['id']} descartado no passo {step_idx}. Motivo: WHERE '{where_clause}' falhou para o valor: {t}")
 
             # Se todos foram filtrados pelo WHERE, esse ramo morre aqui.

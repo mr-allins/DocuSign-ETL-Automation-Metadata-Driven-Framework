@@ -1,3 +1,4 @@
+import os
 import sys
 import time
 import schedule
@@ -8,12 +9,26 @@ from src.auth import configure_auth, generate_new_token
 from src.db import DatabaseManager
 from src.workflows import job_full_load, job_cycle
 from src.state_manager import StateManager
-from src.logger import *
+from src.logger import setup_logging, ExecutionContextFilter
 
 # Configurações de Caminhos
 CONFIG_FILE = "config.yaml"
-LOG_FILE = r"C:\ProgramData\Docusign_automacao\logs\app.log"
+# Caminho do log: variável de ambiente DOCUSIGN_LOG_FILE ou ./logs/app.log
+LOG_FILE = os.environ.get("DOCUSIGN_LOG_FILE", os.path.join("logs", "app.log"))
 STATE_FILE = "state.json"
+
+
+def compute_deadline(start: datetime, hora_finalizacao: str) -> datetime:
+    """
+    Converte "HH:MM" no próximo instante com esse horário a partir de `start`.
+    Se o serviço sobe depois do horário (ex.: sobe 22:00 com limite 02:00), o limite é no dia seguinte.
+    Comparar datetimes, e não strings "HH:MM", evita o erro na virada da meia-noite.
+    """
+    h, m = map(int, hora_finalizacao.split(":"))
+    deadline = start.replace(hour=h, minute=m, second=0, microsecond=0)
+    if deadline <= start:
+        deadline += timedelta(days=1)
+    return deadline
 
 
 if __name__ == "__main__":
@@ -21,6 +36,8 @@ if __name__ == "__main__":
     state_mgr = StateManager(STATE_FILE)
     boot_id = state_mgr.increment_boot()
 
+    os.makedirs(os.path.dirname(os.path.abspath(LOG_FILE)), exist_ok=True)
+    ExecutionContextFilter.current_execution_id = boot_id
     logger, listener = setup_logging(LOG_FILE)
     logger.info(f"--- Iniciando Serviço DocuSign ETL (Boot ID: {boot_id}) ---")
 
@@ -70,20 +87,20 @@ if __name__ == "__main__":
         logger.info(f"Agendamento concluído: Execução a cada {app_config.interval_min} minutos.")
 
         # 8. Loop de Manutenção e Monitoramento de Horário
+        deadline = compute_deadline(datetime.now(), app_config.hora_finalizacao)
         while True:
             # Executa jobs que porventura estejam na fila
             schedule.run_pending()
 
             # --- LÓGICA DE PREVISÃO DE ENCERRAMENTO ---
             # Calcula quando seria o início da PRÓXIMA execução
-            now = datetime.now()
-            next_run_estimate = (now + timedelta(minutes=app_config.interval_min)).strftime("%H:%M")
+            next_run_estimate = datetime.now() + timedelta(minutes=app_config.interval_min)
 
             # Se a próxima execução prevista for IGUAL ou APÓS o limite, encerra agora
-            if next_run_estimate >= app_config.hora_finalizacao:
+            if next_run_estimate >= deadline:
                 logger.info(
-                    f"Finalizando: O próximo ciclo (est. {next_run_estimate}) "
-                    f"excederia o limite de {app_config.hora_finalizacao}."
+                    f"Finalizando: O próximo ciclo (est. {next_run_estimate:%d/%m %H:%M}) "
+                    f"excederia o limite de {deadline:%d/%m %H:%M}."
                 )
                 break
 

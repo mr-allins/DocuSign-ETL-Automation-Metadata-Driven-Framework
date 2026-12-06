@@ -1,215 +1,295 @@
 # DocuSign ETL Automation: Metadata-Driven Framework
 
-Este sistema é uma solução robusta de **Extração, Transformação e Carga (ETL)** projetada para integrar dados da API do DocuSign a ambientes de Data Warehouse.
+ETL que leva os dados da API REST do DocuSign (envelopes, destinatários, usuários e grupos) para um
+Data Warehouse SQL Server. Regras de negócio, mapeamento de colunas, filtros, credenciais e
+agendamento ficam num arquivo **YAML**: mudar o que é coletado ou para onde vai não exige mexer no
+código.
 
-A arquitetura foi construída sob o princípio de não necessitar de manutenções em linhas de codigo: Para tal, o sistema foi desenvolvido com o intuito de ser agnóstico a mudanças de regras de negócio, permitindo que manutenções de parametros sejam feitas exclusivamente via configuração **YAML**.
+> Versão pública de um sistema que está em produção. Não contém dados, credenciais nem
+> configurações da instituição. O histórico de commits ficou no repositório interno.
 
+---
 
-## 🚀 Funcionamento da Engenharia
+## 📌 Contexto e decisões
 
-* **Metadata-Driven Design:** O motor de processamento interpreta o YAML para realizar seleções e gerar classes dinamicamente, gerando parametros que serão utilizados pelo sistema.
-* **Arquitetura Funcional:** Grande parte do sistema é estruturado em arquitetura funcional, possibilitando a adição ou modificação de funções isoladas sem afetar o funcionamento do sistema, além de facilitar testes isolados e logs padronizados. 
-* **Resiliência Nativa:** Implementação de decoradores para gestão de **Exponential Backoff**, revalidação de **Token** de acesso a **API**, tratamento de **Rate Limiting** (429) e falhas transientes de rede.
-* **Integridade Transacional:** Uso de Context Managers para garantir a atomicidade das operações no banco de dados; o sistema realiza `rollback` automático em caso de falha em qualquer lote.
+### O problema
+Uma instituição financeira pública de médio porte precisava acompanhar os contratos assinados
+pelo DocuSign: o que foi enviado, quem assinou, o que expirou e em qual agência. A unidade jurídica
+e os analistas das agências dependiam disso com urgência.
+
+A equipe de sistemas estava ocupada com outras tarefas, sem prazo para assumir o projeto. Na empresa, só uma pessoa programava em Python:
+o autor deste projeto, então estagiário. A escolha era fazer ou o projeto não acontecer.
+
+### As restrições
+1. **Urgência:** precisava entrar em produção rápido.
+2. **Continuidade:** um estagiário sai. O sistema tinha que sobreviver sem o autor.
+3. **Quem mantém:** a manutenção ficaria com pessoas que não programam em Python.
+
+### As decisões
+| Decisão | Por quê | Custo aceito |
+|:--|:--|:--|
+| **Regras no YAML, não no código** | Coluna nova, filtro novo, tabela nova ou conta nova são mudanças de configuração. Quem mantém não precisa saber Python. | Escrever e manter o interpretador do YAML. |
+| **Mapeamento próprio (`from` / `select` / `where` / `UNION` / `case`)** | O JSON do DocuSign é aninhado (envelope → destinatários → campos). A mini-linguagem descreve o achatamento numa sintaxe parecida com SQL, que o time de dados já conhece. | Uma sintaxe a mais para documentar (abaixo). |
+| **Lógica em Python puro, sem framework de orquestração** | Airflow, dbt ou Singer exigiriam que a equipe aprendesse e operasse mais uma ferramenta. Quem conhece lógica de programação consegue ler funções pequenas e isoladas. | Retry, agendamento e estado implementados à mão. |
+| **Contratos que falham no início (fail-fast)** | YAML errado, credencial inválida ou banco fora do ar param o serviço na subida, com a lista de tudo o que está errado, e não no meio de uma carga. | Validação mais longa no `config.py`. |
+| **Credenciais por contrato** | O YAML aponta um módulo e uma função que devolvem as credenciais (Vault, variável de ambiente, o que a infraestrutura usar). Trocar o cofre não muda o ETL. | Uma indireção a mais. |
+| **Upsert com MERGE automático** | O sistema lê a chave primária da tabela de destino e decide entre MERGE e INSERT. Rodar de novo a mesma janela não duplica nada. | Consulta ao catálogo (`sys.*`) a cada lote. |
+
+### O resultado
+O sistema hoje alimenta toda a base de acompanhamento de dados contratuais da instituição, usada
+pela unidade jurídica e pelas agências.
+
+### Integração com o tratamento de erros (fora deste repositório)
+Na produção, o ETL é uma das peças:
+- **Erros de inserção e de MERGE** (registro com chave nula, tipo incompatível, violação no banco)
+  não derrubam o lote. Vão para o log com o registro completo.
+- **Um sistema à parte** lê esse log, trata os dados, avisa o analista responsável e faz a
+  **inserção sob supervisão**.
+- Por isso `db.py` registra a falha e segue, em vez de abortar a carga.
+- Melhorias feitas depois na versão de produção também não estão aqui.
+
+---
+
+## 🚀 Funcionamento
+
+```mermaid
+flowchart LR
+    Y[config.yaml] --> C[config.py<br/>validação fail-fast]
+    C --> M[main.py<br/>agendamento]
+    M --> W[workflows.py<br/>full / incremental]
+    W -->|página por página| D[docusign.py<br/>API REST + JWT]
+    D --> J[json_filter.py<br/>mapeamento YAML]
+    J --> B[db.py<br/>MERGE / INSERT]
+    B --> DW[(Data Warehouse)]
+    B -.erros.-> L[log] -.-> S[tratamento supervisionado]
+    W --> E[state.json<br/>marca d'água por conta]
+```
+
+- **Carga completa (`full_load: True`):** trunca as tabelas no primeiro lote e recoleta tudo desde
+  `default_lookback_date`.
+- **Ciclo incremental:** a cada `intervalo_minutos`, coleta o que mudou desde a última coleta de cada
+  conta e encerra antes de `hora_finalizacao`.
+- **Paginação:** percorre todas as páginas da API, uma página por vez (memória controlada). Cada
+  página é uma transação; se a gravação falha, aquela página sofre `rollback`.
+- **Marca d'água:** fica salva por conta e corresponde ao horário de **início** da coleta. Assim, o
+  que muda durante a coleta entra no ciclo seguinte. Se uma conta falha, a marca dela não avança e a
+  mesma janela é recoletada; as outras contas seguem normalmente.
+- **Resiliência:**
+  - token JWT renovado antes de expirar;
+  - backoff exponencial só para erros transitórios (rede, 429, 5xx);
+  - erros definitivos (400, 401, 404) desistem na hora.
+- **Logs:**
+  - cada inicialização recebe um ID (`Boot-N`) que aparece em todas as linhas;
+  - a escrita no arquivo usa uma fila e uma thread própria;
+  - se o arquivo travar (antivírus, permissão), o log continua em outro arquivo.
 
 ---
 
 ## 🛠️ Estrutura do Projeto
 
-O sistema é modularizado para separar a infraestrutura da lógica de fluxo:
+| Módulo                  | Responsabilidade                                                    |
+|:------------------------|:--------------------------------------------------------------------|
+| `main.py`               | Ponto de entrada: sanity checks, primeiro ciclo e agendamento.      |
+| `src/workflows.py`      | Ciclos full e incremental, paginação e marca d'água.                |
+| `src/json_filter.py`    | Motor do mapeamento: caminhos, `UNION`, `WHERE`, `case`, explosão de listas. |
+| `src/type_filter.py`    | Estratégias de conversão de tipo (`CAST_STRATEGIES`).               |
+| `src/docusign.py`       | Cliente da API REST do DocuSign.                                    |
+| `src/auth.py`           | Token JWT (RS256) e renovação automática.                           |
+| `src/auth_loader.py`    | Carga dinâmica do módulo de credenciais e validação do contrato.    |
+| `src/decorators.py`     | Retry com backoff, monitoramento de execução e autenticação.        |
+| `src/db.py`             | Transação por lote e upsert (MERGE ou INSERT conforme a PK).        |
+| `src/config.py`         | Leitura e validação do YAML.                                        |
+| `src/logger.py`         | Logs com ID de execução e escrita resiliente.                       |
+| `src/state_manager.py`  | Estado entre execuções (`state.json`).                              |
+| `tests/`                | Testes automatizados (pytest).                                      |
 
-| Módulo               | Responsabilidade                                                         |
-|:---------------------|:-------------------------------------------------------------------------|
-| `main.py`            | Ponto de entrada e orquestrador do agendamento.                          |
-| `src/workflows.py`   | Lógica de execução dos ciclos (Full e Incremental).                      |
-| `src/json_filter.py` | Motor de processamento de caminhos e filtros dinâmicos.                  |
-| `src/type_filter.py` | Modulo responsavel pela definição dos filtros dinamicos.                 |
-| `src/docusign.py`    | Cliente de comunicação com a API REST DocuSign.                          |
-| `src/auth.py`        | Provedor de identidade e gestão de tokens JWT.                           |
-| `src/decorators.py`  | Decoradores responsaveis pelas funções automatizadas do sistema.         |
-| `src/db.py`          | ANINHAMENTO de persistência e execução de Bulk Upserts.                  |
-| `src/config.py`      | Validação de invariantes e tipagem das configurações.                    |
-| `src/auth_loader.py` | Validação de invariantes e tipagem das configurações.                    |
-| `src/logger.py`      | Gestão de logs com IDs de execução únicos.                               |
-| `src/state.py`       | Persistência de estado entre ciclos de execução.                         |
+---
+
+## ▶️ Como rodar
+
+```bash
+pip install -r requirements.txt
+python main.py
+```
+
+- O serviço lê `config.yaml` na pasta atual e grava `state.json` ao lado.
+- O log vai para `logs/app.log`. Para mudar, defina a variável de ambiente `DOCUSIGN_LOG_FILE`.
+- Testes:
+
+```bash
+pip install -r requirements-dev.txt
+pytest
+```
 
 ---
 
 ## ⚙️ Configuração YAML
 
-O comportamento do sistema é definido no `config_automacao.yaml`.
+O comportamento do sistema é definido no `config.yaml`. Um exemplo completo está no próprio arquivo.
 
 ### 🔐 1. api_credentials
-A categoria de api_credentials é formalizada pelo uso da chave `api_credentials` seguida por quatro chaves `module`, `method`, `params` e `return` onde return deve obrigatóriamente possuir as seguintes tres chaves `INTEGRATION_KEY`, `USER_ID`, `RSA_PRIVATE`:
+Quatro chaves: `module`, `method`, `params` e `return`. O `return` precisa mapear `INTEGRATION_KEY`,
+`USER_ID` e `RSA_PRIVATE`:
 ```yaml
 api_credentials:
-  module: ""  # Caminho para o arquivo que contem seu script de coleta de credenciais
-  method: "" # Nome da função que serám utilizada para retornar as credenciais
-  params: # Dicionario  de parametros necessarios para a função em especifico
-    param: "" # atributo: "valor"
-    param2: ""
-    param3: ""
-  return: # A função especifica deve retornar uma classe contendo os atributos a seguir
-    INTEGRATION_KEY: "" # Nome do atributo na classe de retorno correspondente ao valor de "INTEGRATION_KEY"
-    USER_ID: "" # Nome do atributo na classe de retorno correspondente ao valor de "USER_ID"
-    RSA_PRIVATE: "" # Nome do atributo na classe de retorno correspondente ao valor de "RSA_PRIVATE"
+  module: ""   # Caminho do script que coleta as credenciais
+  method: ""   # Função desse script que devolve as credenciais
+  params:      # Parâmetros passados para a função
+    param: ""
+  return:      # A função devolve um objeto com estes atributos
+    INTEGRATION_KEY: ""  # Nome do atributo que contém a Integration Key
+    USER_ID: ""          # Nome do atributo que contém o User ID
+    RSA_PRIVATE: ""      # Nome do atributo que contém a chave RSA privada
 ```
 
 ### 🔐 2. db_credentials
-A categoria de db_credentials é formalizada pelo uso da chave `db_credentials` seguida por quatro chaves `module`, `method`, `params` e `return` onde return deve obrigatóriamente possuir a chave `CONNECTION_STRING`:
+Mesmo formato. O `return` precisa mapear `CONNECTION_STRING`:
 ```yaml
-api_credentials:
-  module: ""  # Caminho para o arquivo que contem seu script de coleta de credenciais
-  method: "" # Nome da função que serám utilizada para retornar as credenciais
-  params: # Dicionario  de parametros necessarios para a função em especifico
-    param: "" # atributo: "valor"
-    param2: ""
-    param3: ""
-  return: # A função especifica deve retornar uma classe contendo o atributo a seguir
-    CONNECTION_STRING: "" # Nome do atributo na classe de retorno correspondente ao valor de "CONNECTION_STRING"
+db_credentials:
+  module: ""
+  method: ""
+  params:
+    param: ""
+  return:
+    CONNECTION_STRING: ""  # Nome do atributo que contém a connection string (SecretStr)
 ```
 
-### 🔧 3. Regras de negócio (automação)
-A categoria de automação é formalizada pelo uso da chave `automacao` e ela é seguinte por uma vasta lista de chaves como a seguir:
+### 🔧 3. automacao
 ```yaml
 automacao:
-  full_load: True # True ou False para decidir se o sistema irá truncar as tabelas e inserir todos os dados da API novamente
-  account_id: ["", ""] # Lista de contas que o sistema deve coletar dados
-  base_uri: "" # URL base dos requests da API
-  auth_url: "" # URL para coleta do token de autenticação da API
-  intervalo_minutos: 00 # Tempo de intervalo entre cada ciclo
-  hora_finalizacao: "00:00" # Ultimo horario permitido para o sistema rodar um novo ciclo.
-  default_lookback_date: "00/00/0000" # Data padrão para from_date quando não há última coleta no state.json
-  token_expiration_seconds: 0 # Segundos de validade do token
-  grace_period_seconds: 0 # Período de segurança antes de expirar o token
-  max_retries: 0 # Quantidade de novas tentativas por falha
-  retry_delay: 0 # Delay inicial (em segundos)
-  retry_backoff: 0 # Fator exponencial (>1) para aumentar o delay a cada falha
+  full_load: True                     # True: trunca as tabelas e recoleta tudo na subida
+  account_id: ["", ""]                # Uma ou mais contas DocuSign
+  base_uri: ""                        # URL base da API
+  auth_url: ""                        # URL do servidor de autenticação
+  intervalo_minutos: 5                # Intervalo entre ciclos (> 0)
+  hora_finalizacao: "21:00"           # HH:MM; não inicia ciclo que terminaria depois disso
+  default_lookback_date: "01/01/2000" # Data inicial da carga completa e da primeira coleta
+  token_expiration_seconds: 660       # Validade do token
+  grace_period_seconds: 10            # Renova o token este tanto antes de expirar
+  max_retries: 3                      # Tentativas por chamada
+  retry_delay: 5                      # Espera inicial (segundos)
+  retry_backoff: 2                    # Multiplicador da espera a cada falha
 ```
 
-### 3.1 Retries com backoff:
-> **Fórmula do backoff exponencial**: 
-> $$ x = d \cdot b^{m} $$
-> **onde:** `max_retries = m`, `retry_delay = d`, `retry_backoff = b`.
+#### Retries com backoff
+Espera antes da tentativa *n* (a partir da 2ª): $d \cdot b^{\,n-2}$, com `retry_delay = d` e
+`retry_backoff = b`, até `max_retries` tentativas. Só erros transitórios (rede, 429, 5xx) são
+retentados.
 
-### 🔎 4. Regras de Negócio (filtros de envelope)
-A categoria de filtros de envelope é formalizada pelo uso da chave `envelope_filters` seguida por uma lista de `"atributo":` `"valor"`:
-* A lista de filtros pode ser localizada em `https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/liststatuschanges/`
+### 🔎 4. envelope_filters
+Pares `"atributo": "valor"` repassados à API.
+[Lista de filtros](https://developers.docusign.com/docs/esign-rest-api/reference/envelopes/envelopes/liststatuschanges/).
 ```yaml
 envelope_filters:
-  atributo: "valor"  # Caminho para o arquivo que contem seu script de coleta de credenciais
-  atributo1: "valor1" # Nome da função que serám utilizada para retornar as credenciais
+  "include": "recipients, custom_fields"
+  "order_by": "status_changed"
+  "count": 1000
 ```
+O `from_date` é preenchido pelo sistema (marca d'água ou `default_lookback_date`).
 
-### 🔍 5. Regras de Negócio (filtros de usuario)
-
+### 🔍 5. user_filters
+Pares `"atributo": "valor"` repassados à listagem de usuários.
+[Lista de filtros](https://developers.docusign.com/docs/esign-rest-api/reference/users/users/list/).
+```yaml
+user_filters:
+  additional_info: "true"
+```
+No ciclo incremental, o sistema preenche `last_modified_since`.
 
 ### 💾 6. ETL
-A categoria ETL é formalizada pelo uso da chave `ETL` seguida por duas chaves `connection_string` e `driver`:
+Cada chave sob `ETL` é uma tabela de destino, com o banco (`dw`), o `schema` e os passos (`steps`)
+que dizem como achatar o JSON:
 ```yaml
-database:
-    connection_string: ""
-    driver: ""
+ETL:
+  NOME_DA_TABELA:          # Só o nome, sem schema ou banco
+    dw: "NOME_DO_BANCO"
+    schema: "dbo"
+    steps:
+      - from: "envelopes"
+        select:
+          "NOME_DA_COLUNA TIPO(TAMANHO)": "atributoJson"
 ```
 
-### 6.1 Exemplo acesso ao banco de dados:
+#### Passos e caminhos
+- `from` define em que ponto do JSON o passo está. Os níveis são separados por `.`
+  (`envelopes.recipients.signers`).
+- O valor de cada coluna em `select` é um caminho relativo a esse ponto e também pode descer níveis
+  (`sender.userId`).
+- Se o caminho for uma lista, cada item gera uma linha.
+- Passos seguintes herdam as colunas dos anteriores.
+- Uma lista vazia não descarta o registro: as colunas daquele passo ficam nulas.
 
 ```yaml
-database:
-    connection_string: ""
-    driver: ""
+DM_DOCUSIGN_DESTINATARIO_ENVELOPE:
+  dw: "DW_DOCUSIGN"
+  schema: "dbo"
+  steps:
+    - from: "envelopes"
+      select:
+        "CD_ENVELOPE varchar(50)": "envelopeId"
+    - from: "envelopes.recipients.signers UNION envelopes.recipients.carbonCopies"
+      select:
+        "CD_DESTINATARIO_ENVELOPE varchar(50)": "recipientIdGuid"
+        "NM_DESTINATARIO varchar(100)": "name"
 ```
 
-### 6.2 Mapeamento de ETL:
+#### UNION
+Junta duas ou mais listas no mesmo passo. Os itens de todas viram linhas da mesma tabela:
+```yaml
+- from: "envelopes.recipients.signers UNION envelopes.recipients.carbonCopies"
+```
 
-#### Exemplo de Mapeamento de ETL:
+#### WHERE
+Filtra os itens de uma lista. Operadores: `=`, `!=`, `>`, `<`, `>=`, `<=` e `IN`. A comparação é
+numérica quando os dois lados são números; senão, compara texto.
+```yaml
+- from: "envelopes.customFields.listCustomFields"
+  where: "name = 'Agência'"
+  select:
+    "DS_AGENCIA varchar(5)": "value"
+```
+```yaml
+where: "status IN 'sent,completed,delivered'"
+```
 
+#### CASE
+Mapeia valores. Use `(case)` no lugar do tamanho e uma lista com `from`, `when`/`then` e `else`:
 ```yaml
-NOME_DA_TABELA:
-  - from: "NOME_DO_ANINHAMENTO_JSON" # O uso de '- from' define o ANINHAMENTO no json que estará sendo observado pelo parsing
-    select: # O uso de select define quais ETL ocorrem
-      "NOME_DA_COLUNA TIPAGEM(QUANTIDADE)": "NOME_DO_ATRIBUTO_JSON"
-      "NOME_DA_COLUNA2 TIPAGEM(QUANTIDADE)": "NOME_DO_ATRIBUTO_JSON2"
-  - from: "NOME_DO_ANINHAMENTO_JSON2"
-    select:
-      "NOME_DA_COLUNA3 TIPAGEM(QUANTIDADE)": "NOME_DO_ATRIBUTO_JSON3"
+"DS_SITUACAO varchar(case)":
+  - from: "status"
+  - when: "completed"
+    then: "Concluído"
+  - when: "voided"
+    then: "Cancelado"
+  - else: "Em andamento"
 ```
-#### Explicação de uso das aninhamentos no Mapeamento de ETL:
-O uso dos aninhamentos serve definir de onde esta sendo retirado os atributos, é necessario navegar desdeo mais superficial até o mais profundo, seja por meio do from com 'aninhamento.aninhamento2' ou interno no atributo com 'aninhamento.atributo'.
-```yaml
-NOME_DA_TABELA: # Deve carregar somente o nome, sem schema ou DW.
-  - from: "NOME_DO_ANINHAMENTO_JSON.NOME_DA_ANINHAMENTO_JSON2" # O alinhamento das aninhamentos é feito separado por '.'
-    select: # O select pode incorporar mais de uma 'coluna tipagem: atributo' por vez
-      "NOME_DA_COLUNA TIPAGEM(QUANTIDADE)": "NOME_DO_ATRIBUTO_JSON" 
-  - from: "NOME_DA_ANINHAMENTO_JSON"
-    select:
-      "NOME_DA_COLUNA TIPAGEM(QUANTIDADE)": "NOME_DA_ANINHAMENTO_JSON2.NOME_DO_ATRIBUTO_JSON" # O atributo pode carregar aninhamentos proprias
-```
-#### Casos de usos especiais no Mapeamento de ETL:
-* **Union**
-O uso de union permite selecionar duas ou mais aninhamentos para a coleta sincronizada de dados, garantindo que sejam salvos em uma mesma linha achatada no DB.
-```yaml
-NOME_DA_TABELA:
-  - from: "NOME_DO_ANINHAMENTO_JSON UNION NOME_DO_ANINHAMENTO_JSON2"
-```
-* **Where**
-O uso de where permite selecionar um unico aninhamento especifico em uma lista de aninhamentos, por meio de um unico valor correspondente em um atributo especifico.
-```yaml
-NOME_DA_TABELA:
-  - from: "NOME_DO_ANINHAMENTO_JSON"
-    where: "NOME_DO_ATRIBUTO_JSON = 'valor'"
-    select:
-      "NOME_DA_COLUNA TIPAGEM(QUANTIDADE)": "NOME_DO_ATRIBUTO_JSON2"
-```
-#### Lista de Tipagens parao Mapeamento de ETL
-**Existentes:** Existe uma lista de tipagens criadas para possibilitar o funcionamento do sistema, mas a criação ou modificação é posibilitada pela estrutura de codigos, em caso de modificações é recomendado atualizar esta parte do `README.md` e adicione ao `config.py` para evitar fail-fast.
-```yaml
-datetime: Retorna um YYYY-MM-DD hh:mm:ss
-date: Retorna um YYYY-MM-DD 00:00:00
-now: Retorna um YYYY-MM-DD hh:mm:ss com data e horario do parsing
-varchar(n): Retorna um varchar com (n) caracteres
-string(n): Mesmo que varchar(n)
-char(n): Mesmo que varchar(n)
-text(n): Mesmo que varchar(n)
-int: Retorna um valor int
-integer: Mesmo que int
-decimal: Retorna um float
-float: Mesmo que decimal
-double: Mesmo que decimal
-bool: Retorna True ou False
-boolean: Mesmo que bool
-simnao: Transforma True ou False em 'Sim' ou 'Não'
-```
-**Possibilidade de criar novos:**
-É possivel criar novos tipos ou alterar os existentes acessando type_filter.py e gerando as seguintes modificações:
 
-* **Criação da função**
+#### Tipos
+```yaml
+datetime:   YYYY-MM-DD hh:mm:ss, convertido de UTC para Brasília (UTC-3)
+date:       YYYY-MM-DD 00:00:00, no fuso de Brasília
+now:        data e hora do processamento (ignora o atributo)
+varchar(n): texto truncado em n caracteres (string, char e text são sinônimos)
+int:        inteiro (integer é sinônimo)
+decimal:    número real (float e double são sinônimos)
+bool:       True ou False (boolean é sinônimo)
+simnao:     'Sim' ou 'Não'
+```
+Valor que não converte vira `NULL`.
+
+#### Criando um tipo novo
+Crie a função em `src/type_filter.py` e registre-a em `CAST_STRATEGIES`:
 ```python
-def _cast_nome_da_tipagem(value, dtype, dlen):
+def _cast_nome_do_tipo(value, dtype, dlen):
     """
-    value: Valor recebido pelo atributo no json
-    dtype: Definições especificas pela tipagem.
-    dlen: Quantidade de caracteres maxima
+    value: valor do atributo no JSON
+    dtype: nome do tipo usado no YAML
+    dlen:  tamanho entre parênteses, se houver
     """
-    return
-```
-
-* **Adição da função no mapa de tipagens**
-```python
-CAST_STRATEGIES = {
-    'nome_da_tipagem': _cast_nome_da_tipagem,
-    'nome_da_tipagem2': _cast_nome_da_tipagem2
-}
-```
-* **Exemplo**
-```python
-def _cast_simnao(value, dtype, dlen):
-    val_str = str(value).lower().strip()
-    if val_str in ['true', '1', 'yes', 's', 'on', 'verdadeiro']: return "Sim"
-    if val_str in ['false', '0', 'no', 'n', 'off', 'falso']: return "Não"
-    return None
+    return value
 
 CAST_STRATEGIES = {
-    'simnao': _cast_simnao,
+    'nome_do_tipo': _cast_nome_do_tipo,
 }
 ```
+Depois, acrescente o tipo em `ALLOWED_TYPES` (`src/config.py`) e na lista acima.

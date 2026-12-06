@@ -119,7 +119,7 @@ def retry_on_failure(func: Callable) -> Callable:
         backoff = _app_config.retry_backoff if _app_config else 2
 
         attempts = 0
-        while attempts < max_retries:
+        while True:
             attempt_start = time.time()
             try:
                 return func(*args, **kwargs)
@@ -127,12 +127,13 @@ def retry_on_failure(func: Callable) -> Callable:
                 attempts += 1
                 duration = time.time() - attempt_start
 
-                # O JUIZ: Analisa se o erro é transiente
-                _process_retry_decision(e, func.__name__, attempts, max_retries, duration, current_delay)
+                # O JUIZ: erro não transiente (400, 401, 404...) ou tentativas esgotadas -> desiste na hora,
+                # sem dormir à toa. A exceção sobe para o execution_watcher, que registra e devolve None.
+                if not _process_retry_decision(e, func.__name__, attempts, max_retries, duration, current_delay):
+                    raise
 
                 time.sleep(current_delay)
                 current_delay *= backoff
-        return None
 
     return wrapper
 
